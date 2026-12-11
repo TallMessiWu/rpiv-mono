@@ -33,6 +33,22 @@ const OVERLAY_MORE = "more";
 const OVERLAY_EXPAND_HINT = "{key} to expand";
 const OVERLAY_COLLAPSED = "collapsed";
 
+interface PrimaryScrollViewLike {
+	scrollTop?: number;
+	viewportHeight?: number;
+	contentHeight?: number;
+	isFollowingEnd?: boolean;
+}
+
+interface ScrollAwareTui {
+	mode?: string;
+	viewportTop?: number;
+	isFollowingOutput?: boolean;
+	requestRender(force?: boolean): void;
+	requestViewRender?: () => void;
+	currentLayout?: { primaryScrollView?: PrimaryScrollViewLike };
+}
+
 export class TodoOverlay {
 	private uiCtx: ExtensionUIContext | undefined;
 	private widgetRegistered = false;
@@ -41,11 +57,17 @@ export class TodoOverlay {
 	private hiddenCompletedTaskIds = new Set<number>();
 	private lastNextId: number | undefined;
 	private collapsed = false;
+	private hiddenByScroll = false;
+	private lastRenderedHeight = 0;
+	private lastFollowingViewportTop: number | undefined;
+	private inScrollSync = false;
+	private detachScrollObserver: (() => void) | undefined;
 
 	setUICtx(ctx: ExtensionUIContext): void {
 		// Identity-compare so repeat session_start handlers are idempotent;
 		// on identity change (/reload) invalidate so update() re-registers.
 		if (ctx !== this.uiCtx) {
+			this.clearScrollObserver();
 			this.uiCtx = ctx;
 			this.widgetRegistered = false;
 			this.tui = undefined;
@@ -59,6 +81,7 @@ export class TodoOverlay {
 
 		if (visible.length === 0) {
 			if (this.widgetRegistered) {
+				this.clearScrollObserver();
 				this.uiCtx.setWidget(WIDGET_KEY, undefined);
 				this.widgetRegistered = false;
 				this.tui = undefined;
@@ -71,6 +94,7 @@ export class TodoOverlay {
 				WIDGET_KEY,
 				(tui, factoryTheme) => {
 					this.tui = tui;
+					this.attachScrollObserver(tui as unknown as ScrollAwareTui);
 					return {
 						render: (width: number) => this.renderWidget(this.uiCtx?.theme ?? factoryTheme, width),
 						invalidate: () => {
@@ -88,6 +112,138 @@ export class TodoOverlay {
 		}
 	}
 
+	private attachScrollObserver(scrollTui: ScrollAwareTui): void {
+		this.clearScrollObserver();
+		if (scrollTui.mode !== "fullscreen" || typeof scrollTui.requestViewRender !== "function") {
+			return;
+		}
+
+		// Pi's fullscreen viewport uses `requestViewRender()` for scroll-only frames so
+		// component render output is cached across scroll steps. Observe that hook to
+		// flip `hiddenByScroll` and promote ONLY visibility transitions to `requestRender()`.
+		const origRequestViewRender = scrollTui.requestViewRender;
+		let detached = false;
+		const wrappedRequestViewRender = () => {
+			if (detached || this.inScrollSync) {
+				origRequestViewRender.call(scrollTui);
+				return;
+			}
+			const changed = this.syncScrollHidden(scrollTui);
+			if (changed) {
+				this.inScrollSync = true;
+				try {
+					scrollTui.requestRender();
+				} finally {
+					this.inScrollSync = false;
+				}
+				return;
+			}
+			origRequestViewRender.call(scrollTui);
+		};
+
+		scrollTui.requestViewRender = wrappedRequestViewRender;
+		this.detachScrollObserver = () => {
+			detached = true;
+			if (scrollTui.requestViewRender === wrappedRequestViewRender) {
+				scrollTui.requestViewRender = origRequestViewRender;
+			}
+			this.detachScrollObserver = undefined;
+		};
+	}
+
+	private clearScrollObserver(): void {
+		this.detachScrollObserver?.();
+		this.hiddenByScroll = false;
+		this.lastRenderedHeight = 0;
+		this.lastFollowingViewportTop = undefined;
+		this.inScrollSync = false;
+	}
+
+	private getFullscreenScrollState(
+		tui: ScrollAwareTui,
+	): { isFollowing: boolean; distanceFromBottom: number } | undefined {
+		if (tui.mode !== "fullscreen") return undefined;
+		const sv = tui.currentLayout?.primaryScrollView;
+		const isFollowing =
+			typeof tui.isFollowingOutput === "boolean"
+				? tui.isFollowingOutput
+				: typeof sv?.isFollowingEnd === "boolean"
+					? sv.isFollowingEnd
+					: undefined;
+		if (isFollowing === undefined) return undefined;
+
+		if (isFollowing) {
+			if (typeof tui.viewportTop === "number" && Number.isFinite(tui.viewportTop)) {
+				this.lastFollowingViewportTop = tui.viewportTop;
+			}
+			return { isFollowing: true, distanceFromBottom: 0 };
+		}
+
+		if (
+			sv &&
+			typeof sv.contentHeight === "number" &&
+			typeof sv.viewportHeight === "number" &&
+			typeof sv.scrollTop === "number" &&
+			Number.isFinite(sv.contentHeight) &&
+			Number.isFinite(sv.viewportHeight) &&
+			Number.isFinite(sv.scrollTop)
+		) {
+			const maxScrollTop = Math.max(0, sv.contentHeight - sv.viewportHeight);
+			return { isFollowing: false, distanceFromBottom: Math.max(0, maxScrollTop - sv.scrollTop) };
+		}
+
+		if (
+			typeof tui.viewportTop === "number" &&
+			Number.isFinite(tui.viewportTop) &&
+			this.lastFollowingViewportTop !== undefined
+		) {
+			return {
+				isFollowing: false,
+				distanceFromBottom: Math.max(0, this.lastFollowingViewportTop - tui.viewportTop),
+			};
+		}
+
+		return { isFollowing: false, distanceFromBottom: Number.POSITIVE_INFINITY };
+	}
+
+	/**
+	 * Hide the panel in fullscreen mode once scrolled up past the panel's own height
+	 * (preventing layout-shrink bounce-back in `ScrollView.updateLayout`), and restore
+	 * it as soon as the viewport returns to the bottom (`isFollowingOutput === true`).
+	 * Returns true when `hiddenByScroll` changed.
+	 */
+	private syncScrollHidden(
+		tui: ScrollAwareTui | undefined = this.tui as unknown as ScrollAwareTui | undefined,
+		fallbackThreshold = 0,
+	): boolean {
+		if (!tui) {
+			if (!this.hiddenByScroll) return false;
+			this.hiddenByScroll = false;
+			return true;
+		}
+		const scroll = this.getFullscreenScrollState(tui);
+		if (!scroll) {
+			if (!this.hiddenByScroll) return false;
+			this.hiddenByScroll = false;
+			return true;
+		}
+
+		if (scroll.isFollowing) {
+			if (!this.hiddenByScroll) return false;
+			this.hiddenByScroll = false;
+			return true;
+		}
+
+		if (this.hiddenByScroll) return false;
+
+		const threshold = this.lastRenderedHeight > 0 ? this.lastRenderedHeight : fallbackThreshold;
+		if (scroll.distanceFromBottom > threshold) {
+			this.hiddenByScroll = true;
+			return true;
+		}
+		return false;
+	}
+
 	/** Toggle the panel from a click on the heading row.
 	 *
 	 * Only an unmodified left click counts: task rows keep their own meaning (and
@@ -97,6 +253,7 @@ export class TodoOverlay {
 	 * collapses and expands. Hosts without mouse dispatch never call this and keep
 	 * the keyboard-only behavior. */
 	private handleHeadingClick(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.hiddenByScroll) return undefined;
 		if (event.type !== "click" || event.button !== "left") return undefined;
 		if (event.shift || event.alt || event.ctrl) return undefined;
 		if (event.y !== HEADING_ROW) return undefined;
@@ -121,6 +278,7 @@ export class TodoOverlay {
 	}
 
 	toggleCollapse(): void {
+		if (this.hiddenByScroll) return;
 		this.collapsed = !this.collapsed;
 		// Forced full redraw on the collapsed↔expanded height step, mirroring the
 		// lane-dock's requestRender(shapeChanged); distinct from the non-forced
@@ -163,11 +321,22 @@ export class TodoOverlay {
 		// before the completed-display tracking: a task that is never shown must not be
 		// queued for hide.
 		const maxWidgetLines = getMaxWidgetLines();
-		if (maxWidgetLines === 0) return [];
+		if (maxWidgetLines === 0) {
+			this.lastRenderedHeight = 0;
+			return [];
+		}
 
 		const snapshot = this.getSnapshot();
 		const overlayTasks = this.selectOverlayTasks(snapshot);
-		if (overlayTasks.length === 0) return [];
+		if (overlayTasks.length === 0) {
+			this.lastRenderedHeight = 0;
+			return [];
+		}
+
+		const bodyBudget = this.uiCtx?.getToolsExpanded?.() === true ? overlayTasks.length : maxWidgetLines - 1;
+		const estimatedHeight = this.collapsed ? 3 : Math.min(overlayTasks.length, bodyBudget) + 2;
+		this.syncScrollHidden(this.tui as unknown as ScrollAwareTui | undefined, estimatedHeight);
+		if (this.hiddenByScroll) return [];
 
 		const overlayState = { tasks: overlayTasks, nextId: snapshot.nextId };
 		const truncate = (line: string): string => truncateToWidth(line, width, "…");
@@ -195,7 +364,9 @@ export class TodoOverlay {
 				key === COLLAPSE_KEY_OFF
 					? t("overlay.collapsed", OVERLAY_COLLAPSED)
 					: t("overlay.expandHint", OVERLAY_EXPAND_HINT).replace("{key}", key);
-			return this.withTrailingSpacer([heading, truncate(`${theme.fg("dim", "└─")} ${theme.fg("dim", hint)}`)]);
+			return this.recordRenderedLines(
+				this.withTrailingSpacer([heading, truncate(`${theme.fg("dim", "└─")} ${theme.fg("dim", hint)}`)]),
+			);
 		}
 
 		const lines: string[] = [heading];
@@ -204,7 +375,6 @@ export class TodoOverlay {
 		// Pi's global tool-output expansion mode is read on every render so its
 		// expand/collapse shortcut also expands this live widget. Optional chaining
 		// preserves compatibility with hosts predating getToolsExpanded().
-		const bodyBudget = this.uiCtx?.getToolsExpanded?.() === true ? overlayTasks.length : maxWidgetLines - 1;
 		const layout = selectOverlayLayout(overlayState, bodyBudget);
 		for (const task of layout.visible) {
 			lines.push(truncate(`${theme.fg("dim", "├─")} ${formatOverlayTaskLine(task, theme, showIds)}`));
@@ -225,7 +395,7 @@ export class TodoOverlay {
 		if (layout.hiddenCompleted === 0 && layout.truncatedTail === 0) {
 			const last = lines.length - 1;
 			lines[last] = lines[last].replace("├─", "└─");
-			return this.withTrailingSpacer(lines);
+			return this.recordRenderedLines(this.withTrailingSpacer(lines));
 		}
 
 		const totalHidden = layout.hiddenCompleted + layout.truncatedTail;
@@ -236,7 +406,12 @@ export class TodoOverlay {
 		const summary =
 			overflowParts.length > 0 ? `+${totalHidden} ${more} (${overflowParts.join(", ")})` : `+${totalHidden} ${more}`;
 		lines.push(truncate(`${theme.fg("dim", "└─")} ${theme.fg("dim", summary)}`));
-		return this.withTrailingSpacer(lines);
+		return this.recordRenderedLines(this.withTrailingSpacer(lines));
+	}
+
+	private recordRenderedLines(lines: string[]): string[] {
+		this.lastRenderedHeight = lines.length;
+		return lines;
 	}
 
 	/**
@@ -253,6 +428,7 @@ export class TodoOverlay {
 	}
 
 	dispose(): void {
+		this.clearScrollObserver();
 		if (this.uiCtx) this.uiCtx.setWidget(WIDGET_KEY, undefined);
 		this.widgetRegistered = false;
 		this.tui = undefined;

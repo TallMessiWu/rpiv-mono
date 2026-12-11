@@ -98,6 +98,15 @@ rows, modified clicks, drags and wheel events keep their existing meaning, and
 the click still works when `collapseKey` is `"off"`. Mouse dispatch requires
 Pi's fullscreen mode; a host without it simply never delivers the click.
 
+## Auto-hiding while scrolling up (fullscreen)
+
+In Pi's fullscreen mode, scrolling up past the panel's own height hides the
+todo panel completely (0 rows) so more transcript space is visible without
+causing scroll bounce-back or top-line jumps. Returning to the bottom of the
+transcript restores the panel automatically (preserving any manual collapsed
+state). Tasks completed while the panel is scroll-hidden stay pending until
+you return to the bottom and see them.
+
 ## `/todos`
 
 `/todos` prints the whole list grouped by status, independent of the overlay's
